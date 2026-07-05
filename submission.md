@@ -17,7 +17,7 @@
   - `playlists.py` — create playlist, get metadata, list songs, add a song
   - `users.py` — get user, get streak, get/mark-read notifications
   - `feed.py` — "listening now" feed and general activity feed
-  
+
   Every route follows the same shape: parse the request → call exactly one service
   function → catch `ValueError` → return JSON. No business logic lives in the routes.
 
@@ -54,12 +54,11 @@ after adding the song — `rate_song` has no equivalent call.
 - Routes are pure I/O adapters; all logic (and all five bugs) live in `services/`.
 - IDs are UUID strings everywhere, not autoincrement integers.
 - Several services import models lazily inside functions (e.g. `from models import
-  Playlist` inside `add_to_playlist`) rather than at the top of the file — likely to
+Playlist` inside `add_to_playlist`) rather than at the top of the file — likely to
   avoid a circular import since `models.py` imports `db` from `app.py`.
 - Datetime handling is UTC-aware (`datetime.now(timezone.utc)`), but `streak_service`
   has a defensive `.replace(tzinfo=...)` fallback for values that might come back
   naive — suggesting someone hit a naive/aware mismatch before.
-
 
 ## Issue #1: My listening streak keeps resetting
 
@@ -115,3 +114,88 @@ same-day or gap-reset behavior. I re-ran the reproduction steps: with `darius` a
 streak 3 and `last_listened_at` yesterday, logging a listen today now correctly
 returns a streak of 4. I also re-tested a same-day listen (streak unchanged) and a
 2+ day gap (resets to 1) to confirm those paths still behave as before.
+
+## Issue #5: The last song in a playlist never shows up
+
+**How I reproduced it**
+Picked a seeded playlist and confirmed via `flask shell` that it had 7 rows in the
+`playlist_entries` join table (matching `seed_data.py`, which assigns 7 songs to it).
+Then called `GET /playlists/<playlist_id>/songs` and got back `count: 6` instead of 7
+— one song short.
+
+**How I found the root cause**
+Traced the call chain: `routes/playlists.py` → `get_songs()` → `playlist_service.get_playlist_songs()`.
+The function queries songs joined to `playlist_entries`, filtered by `playlist_id` and
+ordered ascending by `position` — that part looked correct and matched the docstring.
+The last line of the function was the giveaway:
+
+```python
+return [song.to_dict() for song in songs[:-1]]
+```
+
+`songs` is already the full, correctly ordered list at that point — the `[:-1]` slice
+is applied afterward, right before returning. Nothing in the function's docstring,
+the route, or anywhere else in the codebase calls for excluding a song from the
+result.
+
+**The root cause**
+`get_playlist_songs()` builds the correct, fully ordered list of songs from the
+query, but the return statement slices it with `songs[:-1]`, which drops the last
+element of any list regardless of its length. Since the query orders songs ascending
+by `position`, the last element is always the song at the highest position — i.e.,
+the most recently added song in the playlist. This explains the exact symptom in
+the bug report: it's not a random song that goes missing, it's always the last one,
+on every playlist, every time.
+
+**My fix and side-effect check**
+Removed the slice so the full list is returned:
+
+```python
+return [song.to_dict() for song in songs]
+```
+
+Side-effect check: I re-ran the reproduction — the playlist that returned `count: 6`
+now returns `count: 7`, matching the actual `playlist_entries` row count. I also
+reasoned through the boundary case of a single-song playlist: under the old code,
+`songs[:-1]` on a 1-item list returns an empty list, meaning a playlist with exactly
+one song would have shown _zero_ songs — the fix resolves that case too. I checked
+`get_playlist()` (metadata only, no song list) and `get_user_playlists()` and
+confirmed neither touches this slicing logic, so they're unaffected by the change.
+
+## Issue #4: I got notified when a friend added my song to a playlist but not when they rated it
+
+**How I reproduced it**
+Picked a seeded song and its sharer, then had a different user rate the song via
+`POST /songs/<song_id>/rate`. The rating itself succeeded (returned a valid `Rating`
+object), but `GET /users/<sharer_id>/notifications` showed the same count before and
+after (1 → 1) — no notification was created for the rating, even though the sharer
+already had a working notification from an earlier playlist-add action.
+
+**How I found the root cause**
+Compared `add_to_playlist()` and `rate_song()` in `services/notification_service.py`
+side by side, since both are meant to notify a song's original sharer about an
+action taken by someone else. `add_to_playlist()` calls `create_notification(...)`
+after adding the song, guarded by `if song.shared_by != added_by_user_id`. `rate_song()`
+had no equivalent call anywhere in its body — it validated the score, created or
+updated the `Rating` row, committed, and returned, with no notification step at all.
+
+**The root cause**
+This isn't a broken condition or typo — it's a missing feature. `rate_song()` never
+calls `create_notification()`, so no `Notification` row is ever created when a song
+gets rated, regardless of who rates it or how many times. The notification system
+works correctly for playlist-adds because that code path was built out; the
+equivalent call for ratings was simply never added.
+
+**My fix and side-effect check**
+Added a `create_notification` call in `rate_song()`, placed after the existing
+`if/else` block that creates or updates the `Rating` (so it fires on both new
+ratings and updates to an existing rating — a deliberate choice, since a sharer
+may want to know if a friend changes their rating, not just the first time),
+and before `db.session.commit()`. Guarded with `if rater.id != song.shared_by`
+to match the self-action guard already used in `add_to_playlist`, so rating your
+own shared song doesn't notify yourself:
+
+```python
+if rater.id != song.shared_by:
+    create_notification(
+        user_id=song.shared_by,

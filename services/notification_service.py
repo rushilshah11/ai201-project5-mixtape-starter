@@ -105,6 +105,12 @@ def rate_song(user_id: str, song_id: str, score: int) -> Rating:
         rating = Rating(user_id=user_id, song_id=song_id, score=score)
         db.session.add(rating)
 
+    if rater.id != song.shared_by:
+        create_notification(
+            user_id=song.shared_by,
+            notification_type="song_rated",
+            body=f"{rater.username} rated your song '{song.title}' with a {score}/5.",
+        )
     db.session.commit()
 
     return rating
