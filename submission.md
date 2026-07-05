@@ -199,3 +199,44 @@ own shared song doesn't notify yourself:
 if rater.id != song.shared_by:
     create_notification(
         user_id=song.shared_by,
+
+
+## AI Usage
+
+I used Claude mainly for codebase orientation and during debugging.
+
+**Codebase orientation:** I had Claude read through the full repo (`app.py`, `models.py`,
+all route and service files) and summarize what each module was responsible for, and
+trace one full data flow (a user rating a song) end to end. This became the basis of my
+codebase map. I read the actual files myself afterward to confirm the summary matched
+the code before including it in my submission.
+
+**Debugging process:** For each bug, Claude walked me through reproducing the issue
+against the running app *before* looking at any fix — for example, using seeded user
+`darius`'s known streak state to trigger Issue #1 on a real Sunday, rather than guessing.
+For Issue #1, Claude asked me to check what `datetime.weekday()` actually returns for
+Sunday myself in a Python shell rather than just telling me, which is what led me to
+find the `today.weekday() != 6` condition was wrong.
+
+**Where I had to catch and correct Claude's suggestions:** For Issue #4, my first
+attempt at the fix (drafted with Claude's guidance) copied the wrong `notification_type`
+and referenced variables (`adder.username`, `playlist.name`) that don't exist in
+`rate_song`'s scope — Claude prompted me to check this myself, and I corrected it to
+use the actual variables in scope (`rater.username`) and the right type (`song_rated`).
+I also had to decide myself whether the notification should fire only on new ratings
+or on updates too, since Claude presented it as a judgment call rather than a fixed
+answer.
+
+**Where reproduction failed and changed my approach:** For Issue #3 (duplicate search
+results), Claude and I could not reproduce the bug as described — testing showed
+SQLAlchemy's ORM automatically deduplicates the join-based duplicate rows the seed data
+and tests were written to expose. The existing `pytest tests/test_search.py` suite
+passed cleanly. Rather than force a fix for a bug that doesn't currently reproduce, I
+moved on to Issue #5 per the assignment's own guidance, and I'm noting this as a
+documented near-miss rather than a completed fix.
+
+**What I verified myself:** For every fix, I ran the actual reproduction steps against
+the live app before and after the code change, checked side effects Claude prompted me
+to think about (e.g., same-day listens, single-song playlists, self-rating), and ran
+the full `pytest tests/` suite before finalizing.
+```
